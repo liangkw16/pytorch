@@ -519,7 +519,8 @@ void cpu_max_pool_backward(
             // retrieve position of max
             int64_t index = od * output_height * output_width + oh * output_width + ow;
             int64_t maxindex = indices_ptr[index];
-            if (maxindex != -1) {
+            // a window wholly in the padding stores an index past the plane
+            if (maxindex >= 0 && maxindex < input_depth * input_height * input_width) {
               // update gradient
               grad_input_ptr[maxindex] += grad_output_ptr[index];
             }
@@ -581,7 +582,7 @@ void cpu_max_pool_backward_channels_last(
             // TODO: gcc vectorization
             for (int64_t c = 0; c < channels; c++) {
               int64_t maxindex = ind[c];
-              if (maxindex != -1) {
+              if (maxindex >= 0 && maxindex < input_depth * input_height * input_width) {
                 grad_input_ptr[maxindex * channels + c] += gout[c];
               }
             }
