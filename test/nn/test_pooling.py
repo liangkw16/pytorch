@@ -255,42 +255,6 @@ class TestPoolingNN(NNTestCase):
         self.assertEqual(out, out2.float(), atol=0.1, rtol=0)
         self.assertEqual(input.grad, input2.grad.float(), atol=0.1, rtol=0)
 
-    @parametrize_test("dtype", [torch.half, torch.bfloat16])
-    def test_adaptive_avg_pool3d_opmath_accumulation(self, dtype):
-        # 4096 inputs per output: sums in half and bfloat16 stagnate or overflow
-        for shape in ((1, 32, 16, 16), (1, 1, 32, 16, 16)):
-            for value in (1.0, 32.0):
-                input = torch.full(shape, value, dtype=dtype)
-                output = F.adaptive_avg_pool3d(input, (2, 1, 1))
-                self.assertEqual(output, torch.full_like(output, value))
-
-        input = torch.empty((1, 1, 4, 2, 2), dtype=dtype)
-        input[:, :, 0::2] = 40000.0
-        input[:, :, 1::2] = -40000.0
-        output = F.adaptive_avg_pool3d(input, (2, 1, 1))
-        self.assertEqual(output, torch.zeros_like(output))
-
-    @parametrize_test("dtype", [torch.half, torch.bfloat16])
-    @parametrize_test(
-        "sizes",
-        [
-            subtest(((3, 3, 3), (1, 1, 1)), name="single_window"),
-            subtest(((5, 7, 9), (1, 1, 1)), name="single_window_odd"),
-            subtest(((5, 5, 5), (3, 3, 3)), name="overlapping"),
-            subtest(((1, 1, 1), (16, 16, 16)), name="upsampling"),
-        ],
-    )
-    def test_adaptive_avg_pool3d_backward_opmath(self, dtype, sizes):
-        # The result must be the float gradient rounded once, however many
-        # windows cover an input element
-        input_size, output_size = sizes
-        backward = torch.ops.aten._adaptive_avg_pool3d_backward
-        grad_output = torch.randn((2, 3) + output_size, dtype=dtype)
-        input = torch.randn((2, 3) + input_size, dtype=dtype)
-        grad_input = backward(grad_output, input)
-        ref_grad_input = backward(grad_output.float(), input.float()).to(dtype)
-        self.assertEqual(grad_input, ref_grad_input, rtol=0, atol=0)
-
     def test_MaxUnpool2d_output_size(self):
         m = nn.MaxPool2d(3, stride=2, return_indices=True)
         mu = nn.MaxUnpool2d(3, stride=2)
@@ -2789,6 +2753,46 @@ torch.{device_type}.synchronize()
         self.assertEqual(grad.sum(dtype=torch.float).item(), 1024 * 1024)
 
 
+class TestPoolingNNCpuOnly(NNTestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @dtypes(torch.half, torch.bfloat16)
+    def test_adaptive_avg_pool3d_opmath_accumulation(self, device, dtype):
+        # 4096 inputs per output: sums in half and bfloat16 stagnate or overflow
+        for shape in ((1, 32, 16, 16), (1, 1, 32, 16, 16)):
+            for value in (1.0, 32.0):
+                input = torch.full(shape, value, dtype=dtype, device=device)
+                output = F.adaptive_avg_pool3d(input, (2, 1, 1))
+                self.assertEqual(output, torch.full_like(output, value))
+
+        input = torch.empty((1, 1, 4, 2, 2), dtype=dtype, device=device)
+        input[:, :, 0::2] = 40000.0
+        input[:, :, 1::2] = -40000.0
+        output = F.adaptive_avg_pool3d(input, (2, 1, 1))
+        self.assertEqual(output, torch.zeros_like(output))
+
+    @dtypes(torch.half, torch.bfloat16)
+    @parametrize_test(
+        "sizes",
+        [
+            subtest(((3, 3, 3), (1, 1, 1)), name="single_window"),
+            subtest(((5, 7, 9), (1, 1, 1)), name="single_window_odd"),
+            subtest(((5, 5, 5), (3, 3, 3)), name="overlapping"),
+            subtest(((1, 1, 1), (16, 16, 16)), name="upsampling"),
+        ],
+    )
+    def test_adaptive_avg_pool3d_backward_opmath(self, device, dtype, sizes):
+        # The result must be the float gradient rounded once, however many
+        # windows cover an input element
+        input_size, output_size = sizes
+        backward = torch.ops.aten._adaptive_avg_pool3d_backward
+        grad_output = torch.randn((2, 3) + output_size, dtype=dtype, device=device)
+        input = torch.randn((2, 3) + input_size, dtype=dtype, device=device)
+        grad_input = backward(grad_output, input)
+        ref_grad_input = backward(grad_output.float(), input.float()).to(dtype)
+        self.assertEqual(grad_input, ref_grad_input, rtol=0, atol=0)
+
+
 class TestPoolingNNCudaOnly(NNTestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -3002,6 +3006,7 @@ instantiate_device_type_tests(
     TestPoolingNNDevice, globals(), allow_mps=True, allow_xpu=True
 )
 instantiate_parametrized_tests(TestPoolingNN)
+instantiate_device_type_tests(TestPoolingNNCpuOnly, globals(), only_for="cpu")
 instantiate_device_type_tests(TestPoolingNNCudaOnly, globals(), only_for="cuda")
 instantiate_device_type_tests(
     TestPoolingNNMpsOnly, globals(), only_for="mps", allow_mps=True
