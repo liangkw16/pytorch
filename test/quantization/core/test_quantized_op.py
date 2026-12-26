@@ -9103,6 +9103,29 @@ class TestPadding(TestCase):
         qy_hat = torch._C._nn.reflection_pad1d(qx, padding, out=qy_hat)
         self.assertEqual(qy_ref, qy_hat)
 
+    def test_reflection_pad1d_out_checks_padding(self):
+        x = torch.arange(24.0).reshape(2, 3, 4)
+        scale, zp = _calculate_dynamic_qparams(x, torch.quint8)
+        qx = torch.quantize_per_tensor(x, scale, zp, torch.quint8)
+
+        # out is larger than the result so that a kernel which skips the
+        # resize cannot overrun it
+        qy_hat = torch.quantize_per_tensor(
+            torch.empty(2, 3, 16), scale, zp, torch.quint8
+        )
+        torch._C._nn.reflection_pad1d(qx, 2, out=qy_hat)
+        qy_ref = torch.quantize_per_tensor(
+            torch.nn.ReflectionPad1d(2)(x), scale, zp, torch.quint8
+        )
+        self.assertEqual(qy_ref, qy_hat)
+
+        for padding, msg in (
+            ([-5000000, 0], "Calculated output W"),
+            ([4, 0], "Padding size should be less than the corresponding"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, msg):
+                torch._C._nn.reflection_pad1d(qx, padding, out=qy_hat)
+
     @given(batch_size=st.integers(1, 64),
            channels=st.integers(1, 64),
            height=st.integers(16, 128),
