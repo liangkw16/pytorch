@@ -90,9 +90,10 @@ void reflection_pad2d_backward_out_template(
 Tensor& reflection_pad1d_out_quantized_cpu(const Tensor& input, IntArrayRef padding,
     Tensor& output) {
   TORCH_CHECK(input.qscheme() == kPerTensorAffine, "Only per tensor quantization is supported");
+  auto output_size = at::native::padding::pad_shape_check(
+      input, padding, /*dim=*/1, /*is_reflection=*/true);
   set_quantizer_(output, make_per_tensor_affine_quantizer(input.q_scale(), input.q_zero_point(), input.scalar_type()));
-  output.resize_(at::native::padding::pad_shape_check(
-      input, padding, /*dim=*/1, /*is_reflection=*/true));
+  output.resize_(output_size);
   reflection_pad1d_kernel(kCPU, output, input, padding);
   return output;
 }

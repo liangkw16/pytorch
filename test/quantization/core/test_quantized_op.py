@@ -9119,12 +9119,18 @@ class TestPadding(TestCase):
         )
         self.assertEqual(qy_ref, qy_hat)
 
+        # A rejected call leaves out as it was, its quantization included
+        qy_hat = torch.quantize_per_tensor(
+            torch.arange(96.0).reshape(2, 3, 16), 0.5, 3, torch.quint8
+        )
+        expected = qy_hat.clone()
         for padding, msg in (
             ([-5000000, 0], "Calculated output W"),
             ([4, 0], "Padding size should be less than the corresponding"),
         ):
             with self.assertRaisesRegex(RuntimeError, msg):
                 torch._C._nn.reflection_pad1d(qx, padding, out=qy_hat)
+            self.assertEqual(qy_hat, expected, rtol=0, atol=0)
 
     @given(batch_size=st.integers(1, 64),
            channels=st.integers(1, 64),
