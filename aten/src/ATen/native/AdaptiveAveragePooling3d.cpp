@@ -1,8 +1,11 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch.h>
+#include <ATen/OpMathType.h>
 #include <ATen/Parallel.h>
 #include <c10/util/irange.h>
+#include <type_traits>
+#include <vector>
 
 #include <ATen/native/AdaptivePooling.h>
 
@@ -38,6 +41,7 @@ void adaptive_avg_pool3d_out_frame(
     int64_t istrideT,
     int64_t istrideH,
     int64_t istrideW) {
+  using opmath_t = at::opmath_type<scalar_t>;
   at::parallel_for(0, sizeD, 1, [&](int64_t start, int64_t end) {
     for (const auto d : c10::irange(start, end)) {
       /* loop over output */
@@ -63,19 +67,18 @@ void adaptive_avg_pool3d_out_frame(
                 ot * osizeH * osizeW + oh * osizeW + ow;
 
             /* compute local average: */
-            scalar_t sum = 0;
+            opmath_t sum = 0;
             for (const auto it : c10::irange(kT)) {
               for (const auto ih : c10::irange(kH)) {
                 for (const auto iw : c10::irange(kW)) {
-                  scalar_t val =
-                      *(ip + it * istrideT + ih * istrideH + iw * istrideW);
-                  sum += val;
+                  sum += static_cast<opmath_t>(
+                      *(ip + it * istrideT + ih * istrideH + iw * istrideW));
                 }
               }
             }
 
             /* set output to local average */
-            *op = sum / kT / kH / kW;
+            *op = static_cast<scalar_t>(sum / kT / kH / kW);
           }
         }
       }
@@ -167,41 +170,57 @@ void adaptive_avg_pool3d_backward_out_frame(
     int64_t osizeT,
     int64_t osizeH,
     int64_t osizeW) {
+  using opmath_t = at::opmath_type<scalar_t>;
   at::parallel_for(0, sizeD, 1, [&](int64_t start, int64_t end) {
+    // An input element takes the gradient of every window that covers it,
+    // which a Half or BFloat16 sum stalls on
+    std::vector<opmath_t> buffer;
     for (const auto d : c10::irange(start, end)) {
-      scalar_t* gradInput_p_d = gradInput_p + d * isizeT * isizeW * isizeH;
       const scalar_t* gradOutput_p_d = gradOutput_p + d * osizeT * osizeW * osizeH;
+      auto scatter = [&](auto gradInput_p_d) {
+        using acc_t = std::remove_pointer_t<decltype(gradInput_p_d)>;
 
-      /* calculate average */
-      for (const auto ot : c10::irange(osizeT)) {
-        auto istartT = start_index(ot, osizeT, isizeT);
-        auto iendT = end_index(ot, osizeT, isizeT);
-        auto kT = iendT - istartT;
+        /* calculate average */
+        for (const auto ot : c10::irange(osizeT)) {
+          auto istartT = start_index(ot, osizeT, isizeT);
+          auto iendT = end_index(ot, osizeT, isizeT);
+          auto kT = iendT - istartT;
 
-        for (const auto oh : c10::irange(osizeH)) {
-          auto istartH = start_index(oh, osizeH, isizeH);
-          auto iendH = end_index(oh, osizeH, isizeH);
-          auto kH = iendH - istartH;
+          for (const auto oh : c10::irange(osizeH)) {
+            auto istartH = start_index(oh, osizeH, isizeH);
+            auto iendH = end_index(oh, osizeH, isizeH);
+            auto kH = iendH - istartH;
 
-          for (const auto ow : c10::irange(osizeW)) {
-            auto istartW = start_index(ow, osizeW, isizeW);
-            auto iendW = end_index(ow, osizeW, isizeW);
-            auto kW = iendW - istartW;
+            for (const auto ow : c10::irange(osizeW)) {
+              auto istartW = start_index(ow, osizeW, isizeW);
+              auto iendW = end_index(ow, osizeW, isizeW);
+              auto kW = iendW - istartW;
 
-            scalar_t grad_delta =
-                gradOutput_p_d[ot * osizeH * osizeW + oh * osizeW + ow] / kT /
-                kH / kW;
+              acc_t grad_delta = static_cast<acc_t>(
+                  gradOutput_p_d[ot * osizeH * osizeW + oh * osizeW + ow]) / kT /
+                  kH / kW;
 
-            for (const auto it : c10::irange(istartT, iendT)) {
-              for (const auto ih : c10::irange(istartH, iendH)) {
-                for (const auto iw : c10::irange(istartW, iendW)) {
-                  /* update gradient */
-                  gradInput_p_d[it * isizeH * isizeW + ih * isizeW + iw] +=
-                      grad_delta;
+              for (const auto it : c10::irange(istartT, iendT)) {
+                for (const auto ih : c10::irange(istartH, iendH)) {
+                  for (const auto iw : c10::irange(istartW, iendW)) {
+                    /* update gradient */
+                    gradInput_p_d[it * isizeH * isizeW + ih * isizeW + iw] +=
+                        grad_delta;
+                  }
                 }
               }
             }
           }
+        }
+      };
+      scalar_t* gradInput_p_d = gradInput_p + d * isizeT * isizeW * isizeH;
+      if constexpr (std::is_same_v<opmath_t, scalar_t>) {
+        scatter(gradInput_p_d);
+      } else {
+        buffer.assign(isizeT * isizeH * isizeW, 0);
+        scatter(buffer.data());
+        for (const auto i : c10::irange(isizeT * isizeH * isizeW)) {
+          gradInput_p_d[i] = static_cast<scalar_t>(buffer[i]);
         }
       }
     }
