@@ -312,43 +312,6 @@ class TestPoolingNN(NNTestCase):
         self.assertTrue(torch.allclose(upout, ref_upout))
         self.assertTrue(torch.allclose(out.grad, ref_out.grad))
 
-    @parametrize_test("ndim", [2, 3])
-    @parametrize_test("layout", ["contiguous", "channels_last"])
-    def test_max_pool_backward_empty_dilated_window(self, ndim, layout):
-        # Every window lies wholly in the padding, so the forward stores
-        # indices past the end of the plane. grad_input is the head of a larger
-        # buffer, so an out-of-bounds write lands in its guard values.
-        pool = getattr(F, f"max_pool{ndim}d")
-        backward = getattr(
-            torch.ops.aten, f"max_pool{ndim}d_with_indices_backward"
-        ).grad_input
-        shape = (1, 2, 1, 6) if ndim == 2 else (1, 2, 1, 1, 6)
-        args = ([2] * ndim, [2] + [1] * (ndim - 1), [1] * ndim, [2] * ndim)
-        numel = shape[0] * shape[1] * shape[-1]
-        input = torch.arange(1, numel + 1, dtype=torch.float64).reshape(shape)
-        output, indices = pool(input, *args, return_indices=True)
-        self.assertEqual(output, torch.full_like(output, -inf))
-
-        grad_output = torch.ones_like(output)
-        buffer = torch.full((3 * numel,), -7.0, dtype=torch.float64)
-        if layout == "channels_last":
-            memory_format = torch.channels_last if ndim == 2 else torch.channels_last_3d
-            input = input.contiguous(memory_format=memory_format)
-            grad_output = grad_output.contiguous(memory_format=memory_format)
-            grad_input = buffer.as_strided(shape, grad_output.stride())
-        else:
-            grad_input = buffer[:numel].view(shape)
-        actual = backward(
-            grad_output, input, *args, False, indices, grad_input=grad_input
-        )
-        self.assertEqual(actual.data_ptr(), grad_input.data_ptr())
-        self.assertEqual(actual, torch.zeros_like(actual))
-        self.assertEqual(buffer[numel:], torch.full_like(buffer[numel:], -7.0))
-
-        input = input.contiguous().requires_grad_()
-        pool(input, *args).sum().backward()
-        self.assertEqual(input.grad, torch.zeros_like(input))
-
     def test_max_unpool(self):
         with set_default_dtype(torch.double):
             # Test 1D
@@ -2790,6 +2753,48 @@ torch.{device_type}.synchronize()
         self.assertEqual(grad.sum(dtype=torch.float).item(), 1024 * 1024)
 
 
+class TestPoolingNNCpuOnly(NNTestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @parametrize_test("ndim", [2, 3])
+    @parametrize_test("layout", ["contiguous", "channels_last"])
+    def test_max_pool_backward_empty_dilated_window(self, device, ndim, layout):
+        # Every window lies wholly in the padding, so the forward stores
+        # indices past the end of the plane. grad_input is the head of a larger
+        # buffer, so an out-of-bounds write lands in its guard values.
+        pool = getattr(F, f"max_pool{ndim}d")
+        backward = getattr(
+            torch.ops.aten, f"max_pool{ndim}d_with_indices_backward"
+        ).grad_input
+        shape = (1, 2, 1, 6) if ndim == 2 else (1, 2, 1, 1, 6)
+        args = ([2] * ndim, [2] + [1] * (ndim - 1), [1] * ndim, [2] * ndim)
+        numel = shape[0] * shape[1] * shape[-1]
+        input = torch.arange(1, numel + 1, dtype=torch.float64, device=device)
+        input = input.reshape(shape)
+        output, indices = pool(input, *args, return_indices=True)
+        self.assertEqual(output, torch.full_like(output, -inf))
+
+        grad_output = torch.ones_like(output)
+        buffer = torch.full((3 * numel,), -7.0, dtype=torch.float64, device=device)
+        if layout == "channels_last":
+            memory_format = torch.channels_last if ndim == 2 else torch.channels_last_3d
+            input = input.contiguous(memory_format=memory_format)
+            grad_output = grad_output.contiguous(memory_format=memory_format)
+            grad_input = buffer.as_strided(shape, grad_output.stride())
+        else:
+            grad_input = buffer[:numel].view(shape)
+        actual = backward(
+            grad_output, input, *args, False, indices, grad_input=grad_input
+        )
+        self.assertEqual(actual.data_ptr(), grad_input.data_ptr())
+        self.assertEqual(actual, torch.zeros_like(actual))
+        self.assertEqual(buffer[numel:], torch.full_like(buffer[numel:], -7.0))
+
+        input = input.contiguous().requires_grad_()
+        pool(input, *args).sum().backward()
+        self.assertEqual(input.grad, torch.zeros_like(input))
+
+
 class TestPoolingNNCudaOnly(NNTestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -3003,6 +3008,7 @@ instantiate_device_type_tests(
     TestPoolingNNDevice, globals(), allow_mps=True, allow_xpu=True
 )
 instantiate_parametrized_tests(TestPoolingNN)
+instantiate_device_type_tests(TestPoolingNNCpuOnly, globals(), only_for="cpu")
 instantiate_device_type_tests(TestPoolingNNCudaOnly, globals(), only_for="cuda")
 instantiate_device_type_tests(
     TestPoolingNNMpsOnly, globals(), only_for="mps", allow_mps=True
